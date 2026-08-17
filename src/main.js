@@ -8,15 +8,12 @@ import {
   TextRun,
   WidthType,
   AlignmentType,
-  HeadingLevel,
   BorderStyle,
   ImageRun,
   PageBreak,
   ShadingType,
   VerticalAlign,
-  convertInchesToTwip,
   ExternalHyperlink,
-  TextDirection,
 } from 'docx';
 import { saveAs } from 'file-saver';
 
@@ -25,10 +22,6 @@ import { saveAs } from 'file-saver';
 // =============================
 let testCases = [];
 let caseIdCounter = 0;
-
-const GROQ_API_URL = 'https://api.groq.com/openai/v1/chat/completions';
-const GROQ_MODEL = 'llama-3.1-8b-instant';
-const GROQ_API_KEY = import.meta.env.VITE_GROQ_API_KEY || '';
 
 // =============================
 // DOM Helpers
@@ -40,82 +33,108 @@ function showToast(message, type = 'info') {
   const toast = $('#toast');
   toast.textContent = message;
   toast.className = `toast ${type}`;
-  requestAnimationFrame(() => {
-    toast.classList.add('show');
-  });
+  requestAnimationFrame(() => toast.classList.add('show'));
   setTimeout(() => {
     toast.classList.remove('show');
     setTimeout(() => toast.classList.add('hidden'), 350);
   }, 3000);
 }
 
-function showLoading(show) {
-  const overlay = $('#loading-overlay');
-  if (show) {
-    overlay.classList.remove('hidden');
+// =============================
+// Smart Text Parser (no AI)
+// =============================
+function parseTestCaseText(rawText) {
+  const text = rawText.trim();
+  const lines = text.split('\n').map((l) => l.trim()).filter((l) => l.length > 0);
+
+  if (lines.length === 0) {
+    return { title: '', description: '', steps: '' };
+  }
+
+  let title = '';
+  let description = '';
+  let steps = '';
+
+  // Strategy: detect labeled sections like "Título:", "Descrição:", "Steps:", etc.
+  // Also detect BDD keywords (Given/When/Then/And) and numbered steps (1. 2. 3.)
+
+  const labelPatterns = {
+    title: /^(t[ií]tulo|title|nome|name|ct\s*\d|caso\s*de\s*teste)\s*[:：\-–—]/i,
+    description: /^(descri[çc][aã]o|description|objetivo|resumo|summary)\s*[:：\-–—]/i,
+    steps: /^(steps?|passos?|cen[aá]rio|scenario|procedimento|fluxo|pre.?condi[çc]|given|when|then)\s*[:：\-–—]?/i,
+  };
+
+  // Check if the text has explicit labels
+  const hasLabels = lines.some(
+    (line) =>
+      labelPatterns.title.test(line) ||
+      labelPatterns.description.test(line) ||
+      labelPatterns.steps.test(line)
+  );
+
+  if (hasLabels) {
+    // Parse by sections
+    let currentSection = null;
+    const sections = { title: [], description: [], steps: [] };
+
+    for (const line of lines) {
+      if (labelPatterns.title.test(line)) {
+        currentSection = 'title';
+        const value = line.replace(labelPatterns.title, '').trim();
+        if (value) sections.title.push(value);
+      } else if (labelPatterns.description.test(line)) {
+        currentSection = 'description';
+        const value = line.replace(labelPatterns.description, '').trim();
+        if (value) sections.description.push(value);
+      } else if (labelPatterns.steps.test(line)) {
+        currentSection = 'steps';
+        // If the line itself is a step (e.g. "Given que..."), keep the whole line
+        const cleanedLabel = line.replace(/^(steps?|passos?|cen[aá]rio|scenario|procedimento|fluxo)\s*[:：\-–—]\s*/i, '').trim();
+        if (cleanedLabel && cleanedLabel !== line.trim()) {
+          sections.steps.push(cleanedLabel);
+        } else if (/^(given|when|then|and|but|e\s|quando|então|dado)\s/i.test(line)) {
+          sections.steps.push(line);
+        }
+      } else if (currentSection) {
+        sections[currentSection].push(line);
+      }
+    }
+
+    title = sections.title.join(' ').trim();
+    description = sections.description.join('\n').trim();
+    steps = sections.steps.join('\n').trim();
   } else {
-    overlay.classList.add('hidden');
-  }
-}
+    // No labels found — use heuristics
+    // Line 1 is likely the title (especially if it looks like "CT001 - Something")
+    title = lines[0];
 
-// =============================
-// Groq API
-// =============================
-async function parseTestCaseWithGroq(rawText) {
-  const apiKey = GROQ_API_KEY;
+    // Check if remaining lines contain BDD keywords or numbered steps
+    const restLines = lines.slice(1);
+    const bddPattern = /^(given|when|then|and|but|dado|quando|ent[aã]o|e\s)/i;
+    const numberedPattern = /^\d+[\.\)]\s/;
 
-  const systemPrompt = `Você é um assistente especializado em extrair informações de casos de teste de QA.
-O usuário vai colar um texto bruto contendo um caso de teste. Extraia as seguintes informações:
-- title: O título ou identificador do caso de teste
-- description: A descrição do que o teste verifica
-- steps: Os passos para executar o teste (manter a formatação com numeração)
+    const stepsStartIdx = restLines.findIndex(
+      (line) => bddPattern.test(line) || numberedPattern.test(line)
+    );
 
-Responda APENAS com um JSON válido no seguinte formato, sem markdown, sem explicações:
-{"title":"...","description":"...","steps":"..."}
-
-Se algum campo não estiver claro no texto, faça sua melhor interpretação.
-Mantenha os steps exatamente como estão no texto original, preservando a numeração.`;
-
-  const response = await fetch(GROQ_API_URL, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${apiKey}`,
-    },
-    body: JSON.stringify({
-      model: GROQ_MODEL,
-      messages: [
-        { role: 'system', content: systemPrompt },
-        { role: 'user', content: rawText },
-      ],
-      temperature: 0.1,
-      max_tokens: 1024,
-    }),
-  });
-
-  if (!response.ok) {
-    const errBody = await response.text();
-    throw new Error(`Groq API error ${response.status}: ${errBody}`);
+    if (stepsStartIdx >= 0) {
+      // Everything before steps is description
+      description = restLines.slice(0, stepsStartIdx).join('\n').trim();
+      steps = restLines.slice(stepsStartIdx).join('\n').trim();
+    } else if (restLines.length > 0) {
+      // If no obvious steps pattern, first paragraph = description, rest = steps
+      description = restLines[0];
+      if (restLines.length > 1) {
+        steps = restLines.slice(1).join('\n').trim();
+      }
+    }
   }
 
-  const data = await response.json();
-  const content = data.choices?.[0]?.message?.content?.trim();
+  // Clean up: if title starts with a CT identifier pattern, keep it
+  // If title was picked as a label value, it may have "CT001 - Blah" format already
+  title = title.replace(/^[-–—]\s*/, '').trim();
 
-  if (!content) {
-    throw new Error('Resposta vazia da IA');
-  }
-
-  let jsonStr = content;
-  const jsonMatch = content.match(/\{[\s\S]*\}/);
-  if (jsonMatch) {
-    jsonStr = jsonMatch[0];
-  }
-
-  try {
-    return JSON.parse(jsonStr);
-  } catch {
-    throw new Error('Não foi possível interpretar a resposta da IA');
-  }
+  return { title, description, steps };
 }
 
 // =============================
@@ -131,6 +150,18 @@ function openPasteModal() {
 
 function closePasteModal() {
   $('#paste-modal').classList.add('hidden');
+}
+
+function processPaste() {
+  const rawText = $('#paste-input').value.trim();
+  if (!rawText) {
+    showToast('Cole o texto do caso de teste primeiro', 'error');
+    return;
+  }
+
+  const parsed = parseTestCaseText(rawText);
+  closePasteModal();
+  createTestCaseFromParsed(parsed);
 }
 
 // =============================
@@ -223,26 +254,29 @@ function renderTestCase(tc) {
       </div>
     </div>
     <div class="test-case-body">
+      <!-- Pre-filled from paste -->
       <div class="prefilled-separator">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-          <polygon points="13,2 3,14 12,14 11,22 21,10 12,10"/>
+          <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/>
+          <rect x="8" y="2" width="8" height="4" rx="1" ry="1"/>
         </svg>
-        Preenchido pela IA
+        Extraído do texto colado
       </div>
 
       <div class="form-group">
-        <label>Título <span class="prefilled-badge">IA</span></label>
+        <label>Título</label>
         <input type="text" data-field="title" value="${escapeAttr(tc.title)}" readonly />
       </div>
       <div class="form-group">
-        <label>Descrição <span class="prefilled-badge">IA</span></label>
+        <label>Descrição</label>
         <textarea data-field="description" rows="2" readonly>${escapeHtml(tc.description)}</textarea>
       </div>
       <div class="form-group">
-        <label>Steps <span class="prefilled-badge">IA</span></label>
+        <label>Steps</label>
         <textarea data-field="steps" rows="4" readonly>${escapeHtml(tc.steps)}</textarea>
       </div>
 
+      <!-- Manual fields -->
       <div class="prefilled-separator">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
           <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/>
@@ -267,6 +301,7 @@ function renderTestCase(tc) {
         <input type="text" data-field="url" placeholder="https://app.example.com/feature" />
       </div>
 
+      <!-- Evidence Upload -->
       <div class="evidence-section">
         <label>Evidências</label>
         <div class="evidence-dropzone" data-action="upload">
@@ -315,8 +350,7 @@ function setupCardEvents(card, tc) {
   card.querySelectorAll('[data-field]').forEach((el) => {
     const field = el.dataset.field;
     if (el.hasAttribute('readonly')) return;
-    const event = el.tagName === 'SELECT' ? 'change' : 'input';
-    el.addEventListener(event, () => {
+    el.addEventListener('input', () => {
       tc[field] = el.value;
     });
   });
@@ -362,32 +396,8 @@ function renderEvidenceThumb(evidence, tc, grid) {
 }
 
 // =============================
-// Process Paste
+// DOCX Builder (matching CT001.docx format)
 // =============================
-async function processPaste() {
-  const rawText = $('#paste-input').value.trim();
-  if (!rawText) {
-    showToast('Cole o texto do caso de teste primeiro', 'error');
-    return;
-  }
-  closePasteModal();
-  showLoading(true);
-  try {
-    const parsed = await parseTestCaseWithGroq(rawText);
-    showLoading(false);
-    createTestCaseFromParsed(parsed);
-  } catch (err) {
-    showLoading(false);
-    console.error(err);
-    showToast('Erro ao processar: ' + err.message, 'error');
-  }
-}
-
-// =============================
-// DOCX Builder Helpers (matching CT001.docx format)
-// =============================
-
-// Border style matching the base document: #E6E6E6, thin single line
 const CELL_BORDER = {
   style: BorderStyle.SINGLE,
   size: 6,
@@ -401,7 +411,6 @@ const TABLE_CELL_BORDERS = {
   right: CELL_BORDER,
 };
 
-// Label cell (left column): bold text, #F5F5F5 background
 function makeLabelCell(text) {
   return new TableCell({
     width: { size: 25, type: WidthType.PERCENTAGE },
@@ -416,24 +425,18 @@ function makeLabelCell(text) {
   });
 }
 
-// Value cell (right column): normal text, white background, supports multiline
 function makeValueCell(text) {
   const lines = (text || '-').split('\n');
-  const paragraphs = lines.map((line) =>
-    new Paragraph({
-      children: [new TextRun({ text: line, font: 'Calibri', size: 22 })],
-    })
-  );
-
   return new TableCell({
     width: { size: 75, type: WidthType.PERCENTAGE },
-    children: paragraphs,
+    children: lines.map((line) =>
+      new Paragraph({ children: [new TextRun({ text: line, font: 'Calibri', size: 22 })] })
+    ),
     borders: TABLE_CELL_BORDERS,
     verticalAlign: VerticalAlign.CENTER,
   });
 }
 
-// Value cell with hyperlink (for URL and Title)
 function makeHyperlinkValueCell(text, url) {
   return new TableCell({
     width: { size: 75, type: WidthType.PERCENTAGE },
@@ -461,52 +464,40 @@ function makeHyperlinkValueCell(text, url) {
   });
 }
 
-// Build a single test case table (2 columns: Label | Value)
 function buildTestCaseTable(tc, qaName) {
   const rows = [];
 
-  // Row: Título (with hyperlink if URL exists)
   if (tc.url) {
     rows.push(new TableRow({ children: [makeLabelCell('Título'), makeHyperlinkValueCell(tc.title || '-', tc.url)] }));
   } else {
     rows.push(new TableRow({ children: [makeLabelCell('Título'), makeValueCell(tc.title)] }));
   }
 
-  // Row: Descrição
   rows.push(new TableRow({ children: [makeLabelCell('Descrição'), makeValueCell(tc.description)] }));
-
-  // Row: Steps
   rows.push(new TableRow({ children: [makeLabelCell('Steps'), makeValueCell(tc.steps)] }));
-
-  // Row: Resultado Esperado
   rows.push(new TableRow({ children: [makeLabelCell('Resultado Esperado'), makeValueCell(tc.expectedResult)] }));
-
-  // Row: Resultado Obtido
   rows.push(new TableRow({ children: [makeLabelCell('Resultado Obtido'), makeValueCell(tc.obtainedResult)] }));
 
-  // Row: URL (with hyperlink)
   if (tc.url) {
     rows.push(new TableRow({ children: [makeLabelCell('URL'), makeHyperlinkValueCell(tc.url, tc.url)] }));
   } else {
     rows.push(new TableRow({ children: [makeLabelCell('URL'), makeValueCell('-')] }));
   }
 
-  // Row: QA
   rows.push(new TableRow({ children: [makeLabelCell('QA'), makeValueCell(qaName)] }));
 
   return new Table({
     rows,
     width: { size: 100, type: WidthType.PERCENTAGE },
-    columnWidths: [2293, 6913], // matching base doc proportions (~25%/75%)
+    columnWidths: [2293, 6913],
   });
 }
 
 // =============================
-// DOCX Generation (matching CT001.docx format exactly)
+// DOCX Generation
 // =============================
 async function generateDocx() {
   const qaName = $('#qa-name').value.trim() || 'QA';
-  const reportTitle = $('#report-title').value.trim() || '';
 
   if (testCases.length === 0) {
     showToast('Adicione pelo menos um caso de teste', 'error');
@@ -521,15 +512,12 @@ async function generateDocx() {
     for (let i = 0; i < testCases.length; i++) {
       const tc = testCases[i];
 
-      // Page break before each test case (except the first)
       if (i > 0) {
         allChildren.push(new Paragraph({ children: [new PageBreak()] }));
       }
 
-      // Test case table
       allChildren.push(buildTestCaseTable(tc, qaName));
 
-      // Evidences right after the table (same page flow)
       if (tc.evidences.length > 0) {
         for (const ev of tc.evidences) {
           try {
@@ -541,19 +529,12 @@ async function generateDocx() {
             }
 
             const dimensions = await getImageDimensions(ev.dataUrl);
-
-            // Max width: ~5400000 EMU = ~5.66 inches (matching base doc second image)
-            // Max height: ~3550000 EMU = ~3.72 inches
             const maxWidthPx = 566;
             const maxHeightPx = 372;
 
             let width = dimensions.width;
             let height = dimensions.height;
-
-            const scaleW = maxWidthPx / width;
-            const scaleH = maxHeightPx / height;
-            const scale = Math.min(scaleW, scaleH, 1);
-
+            const scale = Math.min(maxWidthPx / width, maxHeightPx / height, 1);
             width = Math.round(width * scale);
             height = Math.round(height * scale);
 
@@ -573,7 +554,7 @@ async function generateDocx() {
             console.error('Error embedding image:', ev.name, err);
             allChildren.push(
               new Paragraph({
-                children: [new TextRun({ text: `[Erro ao carregar imagem: ${ev.name}]`, color: 'ef4444', size: 20 })],
+                children: [new TextRun({ text: `[Erro ao carregar: ${ev.name}]`, color: 'ef4444', size: 20 })],
                 spacing: { after: 200 },
               })
             );
@@ -582,37 +563,23 @@ async function generateDocx() {
       }
     }
 
-    // Document: Portrait, matching base doc margins (1417/1701 twips)
     const doc = new Document({
-      sections: [
-        {
-          properties: {
-            page: {
-              size: {
-                width: 11906,
-                height: 16838,
-              },
-              margin: {
-                top: 1417,
-                right: 1701,
-                bottom: 1417,
-                left: 1701,
-              },
-            },
+      sections: [{
+        properties: {
+          page: {
+            size: { width: 11906, height: 16838 },
+            margin: { top: 1417, right: 1701, bottom: 1417, left: 1701 },
           },
-          children: allChildren,
         },
-      ],
+        children: allChildren,
+      }],
     });
 
     const blob = await Packer.toBlob(doc);
-
-    // Use first test case title for filename if available
     const firstTitle = testCases[0]?.title?.split(' - ')?.[0] || 'relatorio';
     const safeTitle = firstTitle.replace(/[^a-zA-Z0-9]/g, '_');
-    const filename = `${safeTitle}.docx`;
-    saveAs(blob, filename);
-    showToast(`"${filename}" gerado com sucesso!`, 'success');
+    saveAs(blob, `${safeTitle}.docx`);
+    showToast(`"${safeTitle}.docx" gerado com sucesso!`, 'success');
   } catch (err) {
     console.error(err);
     showToast('Erro ao gerar relatório: ' + err.message, 'error');
@@ -641,7 +608,10 @@ function getImageType(filename) {
 function init() {
   renderEmptyState();
 
+  // "Novo Caso" opens the paste modal
   $('#btn-add-case').addEventListener('click', openPasteModal);
+
+  // Paste modal events
   $('#modal-close').addEventListener('click', closePasteModal);
   $('#modal-cancel').addEventListener('click', closePasteModal);
   $('#modal-process').addEventListener('click', processPaste);
@@ -650,12 +620,12 @@ function init() {
     if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); processPaste(); }
   });
 
+  // Generate DOCX
   $('#btn-generate').addEventListener('click', generateDocx);
 
+  // ESC closes modal
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape') {
-      if (!$('#paste-modal').classList.contains('hidden')) closePasteModal();
-    }
+    if (e.key === 'Escape' && !$('#paste-modal').classList.contains('hidden')) closePasteModal();
   });
 }
 
